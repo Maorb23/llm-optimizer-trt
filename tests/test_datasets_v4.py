@@ -268,6 +268,13 @@ def test_thinking_and_eos_explicit_payload(cls):
     "text,expected",
     [
         ("Final answer: B", 1),
+        ("Final answer: **B**", 1),
+        ("Final answer: <B>", 1),
+        ("**Final answer: B**", 1),
+        ("## Final Answer\n\nB", 1),
+        ("Final answer: B\nFinal answer: B", 1),
+        ("Final answer: **A**\nFinal answer: <B>", 0),
+        ("Final answer: **B**\nmore text", 0),
         ("B", 1),
         ("I considered B, but Final answer: A", 0),
         ("Final answer: A\nFinal answer: B", 0),

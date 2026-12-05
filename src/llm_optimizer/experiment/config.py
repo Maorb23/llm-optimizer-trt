@@ -3,8 +3,23 @@
 import copy
 import json
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+
+QLOGNEI_DEFAULTS = {
+    "botorch_mc_samples": 512,
+    "botorch_raw_samples": 512,
+    "botorch_num_restarts": 10,
+    "botorch_maxiter": 200,
+    "botorch_batch_limit": 5,
+    "botorch_prune_baseline": False,
+    "botorch_cache_root": True,
+    "botorch_tau_max": 0.01,
+    "botorch_tau_relu": 1e-6,
+    "botorch_fat": True,
+}
 
 
 @dataclass(frozen=True)
@@ -26,6 +41,7 @@ class ExperimentConfig:
             cls._validate(config)
         except (KeyError, TypeError, AttributeError) as exc:
             raise ValueError(f"Invalid or missing experiment setting: {exc}") from exc
+        config["sampler_settings"] = {**QLOGNEI_DEFAULTS, **config["sampler_settings"]}
         return cls(config)
 
     @staticmethod
@@ -68,7 +84,9 @@ class ExperimentConfig:
         for name in ("frameworks", "real_frameworks"):
             if not set(c[name]) <= frameworks:
                 raise ValueError(f"Unsupported {name}")
-        samplers = {"grid", "random", "qmc", "tpe", "tpe_multivariate", "gp", "nsga2"}
+        samplers = {
+            "grid", "random", "qmc", "tpe", "tpe_multivariate", "gp", "nsga2", "botorch"
+        }
         for name in ("sampler_names", "pareto_samplers"):
             if not set(c[name]) <= samplers:
                 raise ValueError(f"Unsupported {name}")
@@ -135,10 +153,39 @@ class ExperimentConfig:
             not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0
         ):
             raise ValueError('request_rate must be positive or "inf"')
-        if set(c["sampler_settings"]) != set(DEFAULTS["sampler_settings"]):
+        sampler_settings = c["sampler_settings"]
+        optional_sampler_settings = {"botorch_acquisition", "botorch_noise_std_ms"}
+        required_sampler_settings = set(DEFAULTS["sampler_settings"])
+        optional_sampler_settings.update(QLOGNEI_DEFAULTS)
+        if set(sampler_settings) - optional_sampler_settings != required_sampler_settings:
             raise ValueError("Invalid sampler_settings keys")
-        for value in c["sampler_settings"].values():
-            positive(value, "sampler_settings")
+        for key in required_sampler_settings:
+            positive(sampler_settings[key], f"sampler_settings.{key}")
+        for key, default in QLOGNEI_DEFAULTS.items():
+            value = sampler_settings.get(key, default)
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ValueError(f"sampler_settings.{key} must be boolean")
+            elif isinstance(default, int):
+                positive(value, f"sampler_settings.{key}")
+            elif (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not 0 < value <= sys.float_info.max
+            ):
+                raise ValueError(f"sampler_settings.{key} must be finite and positive")
+        if sampler_settings.get("botorch_acquisition", "auto") not in ("auto", "qlognei"):
+            raise ValueError("botorch_acquisition must be auto or qlognei")
+        noise_std = sampler_settings.get("botorch_noise_std_ms")
+        if noise_std is not None and (
+            isinstance(noise_std, bool)
+            or not isinstance(noise_std, (int, float))
+            or not 0 < noise_std <= math.sqrt(sys.float_info.max)
+            or noise_std * noise_std == 0
+        ):
+            raise ValueError("botorch_noise_std_ms must have a positive finite variance")
+        if noise_std is not None and sampler_settings.get("botorch_acquisition") != "qlognei":
+            raise ValueError("botorch_noise_std_ms requires botorch_acquisition=qlognei")
         if c["gpu_budget"] is not None and (
             isinstance(c["gpu_budget"], bool)
             or not isinstance(c["gpu_budget"], (int, float))

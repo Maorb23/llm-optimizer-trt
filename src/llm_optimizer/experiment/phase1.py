@@ -251,10 +251,14 @@ class Phase1Runner:
         ))
         if not samplers or len(set(samplers)) != len(samplers):
             raise ValueError("Select a nonempty list of distinct samplers")
-        supported = {"gp", "tpe", "tpe_multivariate", "nsga2", "random", "qmc", "grid"}
+        supported = {
+            "gp", "tpe", "tpe_multivariate", "nsga2", "random", "qmc", "grid", "botorch"
+        }
         if not set(samplers) <= supported:
             raise ValueError(f"Unknown samplers: {sorted(set(samplers) - supported)}")
-        if constrained and not set(samplers) <= {"gp", "tpe", "tpe_multivariate", "nsga2"}:
+        if constrained and not set(samplers) <= {
+            "gp", "tpe", "tpe_multivariate", "nsga2", "botorch"
+        }:
             raise ValueError("Select a constraint-aware sampler")
         results = {}
         with self.lock():

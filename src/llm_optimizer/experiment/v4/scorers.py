@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .datasets import canonical
 
-SCORER_VERSION = "scorers-v4.1"
+SCORER_VERSION = "scorers-v4.2"
 
 
 @dataclass(frozen=True)
@@ -55,18 +55,22 @@ class ScorerSettings:
 
 def gpqa_score(text, reference):
     # Require an unambiguous final answer, never search the chain of thought.
-    text = text.rstrip()
+    # Ignore Markdown emphasis, while keeping final-answer boundaries strict.
+    text = text.replace("**", "").replace("__", "").rstrip()
+    answer = r"(?:\([ABCD]\)|<[ABCD]>|[ABCD])"
     matches = list(
         re.finditer(
-            r"(?im)^[ \t]*Final answer[ \t]*:[ \t]*\(?([ABCD])\)?[. \t]*$", text
+            rf"(?im)^[ \t]*(?:\#{{1,6}}[ \t]+)?Final answer"
+            rf"[ \t]*(?::[ \t]*(?:\n(?:[ \t]*\n)*[ \t]*)?|\n(?:[ \t]*\n)*[ \t]*)"
+            rf"({answer})[. \t]*$", text
         )
     )
-    if matches and (len(matches) != 1 or matches[0].end() != len(text)):
+    if matches and matches[-1].end() != len(text):
         return {"accuracy": 0.0, "predicted": None}
-    matches = [m.group(1).upper() for m in matches]
-    if not matches and re.fullmatch(r"\s*\(?[ABCD]\)?[.\s]*", text):
+    matches = [m.group(1).strip("()<>").upper() for m in matches]
+    if not matches and re.fullmatch(rf"\s*{answer}[.\s]*", text):
         matches = re.findall("[ABCD]", text)
-    predicted = matches[0] if len(matches) == 1 else None
+    predicted = matches[0] if len(set(matches)) == 1 else None
     return {"accuracy": float(predicted == reference["answer"]), "predicted": predicted}
 
 

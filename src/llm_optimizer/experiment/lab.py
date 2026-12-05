@@ -23,8 +23,84 @@ from optuna.trial import TrialState
 from scipy.stats import spearmanr
 from scipy.stats import t as student_t
 
+from llm_optimizer.experiment.config import QLOGNEI_DEFAULTS
 from llm_optimizer.search_profiles import EXPANDED_CHOICES
 from llm_optimizer.trial_telemetry import TrialTelemetry
+
+
+def qlognei_candidates(
+    train_x, train_obj, train_con, bounds, pending_x, *,
+    noise_std_ms=None, settings=None, record_acquisition_time=None,
+):
+    """Propose one candidate for unconstrained scalar latency optimization."""
+    import torch
+    from botorch.acquisition.acquisition import MCSamplerMixin
+    from botorch.acquisition.logei import qLogNoisyExpectedImprovement
+    from botorch.fit import fit_gpytorch_mll
+    from botorch.models import SingleTaskGP
+    from botorch.models.transforms.outcome import Standardize
+    from botorch.optim import optimize_acqf
+    from botorch.sampling.normal import SobolQMCNormalSampler
+    from botorch.utils.transforms import normalize, unnormalize
+    from gpytorch.mlls import ExactMarginalLogLikelihood
+
+    if train_con is not None or train_obj.shape[-1] != 1:
+        raise ValueError("qLogNEI requires one unconstrained objective")
+
+    x = normalize(train_x, bounds=bounds)
+    noise_variance = (
+        None if noise_std_ms is None else torch.full_like(train_obj, noise_std_ms**2)
+    )
+    model = SingleTaskGP(
+        x, train_obj, train_Yvar=noise_variance, outcome_transform=Standardize(m=1)
+    )
+    fit_gpytorch_mll(ExactMarginalLogLikelihood(model.likelihood, model))
+    # The Gaussian likelihood is fitted in standardized outcome units.
+    fitted_std_ms = (
+        model.likelihood.noise.detach().sqrt() * model.outcome_transform.stdvs
+    ).mean().item()
+    mode = "inferred" if noise_std_ms is None else "fixed"
+    optuna.logging.get_logger("optuna").info(
+        "BoTorch qLogNEI observation noise (%s) %.3f ms SD, %d observations",
+        mode, fitted_std_ms, train_obj.shape[0],
+    )
+    settings = {**QLOGNEI_DEFAULTS, **(settings or {})}
+    started = time.perf_counter()
+    try:
+        sample_shape = torch.Size([settings["botorch_mc_samples"]])
+        # Preserve lazy sampler creation and its RNG order for the baseline.
+        sampler = (
+            None
+            if sample_shape == MCSamplerMixin._default_sample_shape
+            else SobolQMCNormalSampler(sample_shape=sample_shape)
+        )
+        acquisition = qLogNoisyExpectedImprovement(
+            model=model,
+            X_baseline=x,
+            X_pending=None if pending_x is None else normalize(pending_x, bounds=bounds),
+            sampler=sampler,
+            prune_baseline=settings["botorch_prune_baseline"],
+            cache_root=settings["botorch_cache_root"],
+            tau_max=settings["botorch_tau_max"],
+            tau_relu=settings["botorch_tau_relu"],
+            fat=settings["botorch_fat"],
+        )
+        candidate, _ = optimize_acqf(
+            acq_function=acquisition,
+            bounds=torch.stack((torch.zeros_like(bounds[0]), torch.ones_like(bounds[1]))),
+            q=1,
+            num_restarts=settings["botorch_num_restarts"],
+            raw_samples=settings["botorch_raw_samples"],
+            options={
+                "batch_limit": settings["botorch_batch_limit"],
+                "maxiter": settings["botorch_maxiter"],
+            },
+            sequential=True,
+        )
+    finally:
+        if record_acquisition_time is not None:
+            record_acquisition_time(time.perf_counter() - started)
+    return unnormalize(candidate.detach(), bounds=bounds)
 
 
 def display(value):
@@ -311,6 +387,7 @@ class NotebookWandbLogger:
             for key in (
                 "gpu_seconds",
                 "orchestrator_wall_seconds",
+                "acquisition_wall_seconds",
                 "pruned_at_fraction",
             ):
                 if key in trial.user_attrs:
@@ -1115,6 +1192,20 @@ class Lab:
             menu["graph_padding"] = [0, 1]
         return menu
 
+    def uses_qlognei(self, sampler_name, target, constrained):
+        return (
+            sampler_name == "botorch"
+            and target == "e2e"
+            and not constrained
+            and self.SAMPLER_SETTINGS.get("botorch_acquisition") == "qlognei"
+        )
+
+    def qlognei_settings(self):
+        return {
+            key: self.SAMPLER_SETTINGS.get(key, default)
+            for key, default in QLOGNEI_DEFAULTS.items()
+        }
+
     def make_sampler(
         self,
         name,
@@ -1124,9 +1215,12 @@ class Lab:
         constrained=False,
         space_kind="baseline",
         choices=None,
+        *,
+        target=None,
+        record_acquisition_time=None,
     ):
         self.workload_for(concurrency)
-        if constrained and name not in {"tpe", "tpe_multivariate", "gp", "nsga2"}:
+        if constrained and name not in {"tpe", "tpe_multivariate", "gp", "nsga2", "botorch"}:
             raise ValueError("Select a constraint-aware sampler.")
         extra = {"constraints_func": self.constraints} if constrained else {}
         startup = self.SAMPLER_SETTINGS[
@@ -1169,6 +1263,22 @@ class Lab:
                 deterministic_objective=False,
                 **extra,
             )
+        if name == "botorch":
+            try:
+                from optuna_integration import BoTorchSampler
+            except ImportError as exc:
+                raise ImportError(
+                    "BoTorchSampler requires the optional BoTorch dependencies. "
+                    "Install them with pip install -e '.[botorch]'."
+                ) from exc
+            if self.uses_qlognei(name, target, constrained):
+                extra["candidates_func"] = partial(
+                    qlognei_candidates,
+                    noise_std_ms=self.SAMPLER_SETTINGS.get("botorch_noise_std_ms"),
+                    settings=self.qlognei_settings(),
+                    record_acquisition_time=record_acquisition_time,
+                )
+            return BoTorchSampler(seed=seed, n_startup_trials=startup, **extra)
         if name == "nsga2":
             return optuna.samplers.NSGAIISampler(
                 seed=seed,
@@ -1190,10 +1300,14 @@ class Lab:
         pruner=None,
         phase=None,
         choices=None,
+        *,
+        record_acquisition_time=None,
     ):
         target = target or self.default_target(concurrency)
         sampler = self.make_sampler(
-            sampler_name, framework, concurrency, seed, constrained, space_kind, choices
+            sampler_name, framework, concurrency, seed, constrained, space_kind, choices,
+            target=target,
+            record_acquisition_time=record_acquisition_time,
         )
         study = optuna.create_study(
             study_name=name,
@@ -1287,6 +1401,13 @@ class Lab:
             self.verify_pruning_workload(
                 benchmark, phase, concurrency, framework, target, sampler_name, seed
             )
+        uses_qlognei = self.uses_qlognei(sampler_name, target, constrained)
+        acquisition_wall_seconds = 0.0
+
+        def record_acquisition_time(seconds):
+            nonlocal acquisition_wall_seconds
+            acquisition_wall_seconds += seconds
+
         study, default_budget = self.create_phase_a_study(
             sampler_name,
             framework,
@@ -1299,6 +1420,7 @@ class Lab:
             pruner,
             phase,
             choices,
+            record_acquisition_time=record_acquisition_time if uses_qlognei else None,
         )
         budget = default_budget if trials is None else trials
         if budget is None:
@@ -1358,17 +1480,27 @@ class Lab:
         }
         if use_checkpoints:
             contract["checkpoint_requests"] = schedule
+        if uses_qlognei:
+            contract["sampler_settings"]["botorch_acquisition"] = "qlognei"
+            contract["sampler_settings"].update(self.qlognei_settings())
+            noise_std_ms = self.SAMPLER_SETTINGS.get("botorch_noise_std_ms")
+            if noise_std_ms is not None:
+                contract["sampler_settings"]["botorch_noise_std_ms"] = noise_std_ms
         previous = study.user_attrs.get("contract")
         if previous is not None:
             ignored = {"budget_trials", "budget_gpu_seconds", "quick_demo"}
             old = {k: v for k, v in previous.items() if k not in ignored}
+            if old.get("sampler_settings", {}).get("botorch_acquisition") == "qlognei":
+                old["sampler_settings"] = {**QLOGNEI_DEFAULTS, **old["sampler_settings"]}
             new = {k: v for k, v in contract.items() if k not in ignored}
             if json.dumps(old, sort_keys=True) != json.dumps(new, sort_keys=True):
                 raise ValueError(
                     "Existing study has different experimental settings. "
                     "Use its original settings or create a new study."
                 )
-            contract = previous
+            contract = {**previous, "sampler_settings": old["sampler_settings"]}
+            if contract != previous:
+                study.set_user_attr("contract", contract)
         else:
             study.set_user_attr("contract", contract)
 
@@ -1395,9 +1527,17 @@ class Lab:
             study.set_user_attr("gp_failure_log", str(gp_policy.path))
 
         def objective(trial):
-            config = self.suggest_config(
-                trial, framework, concurrency, space_kind, choices
-            )
+            nonlocal acquisition_wall_seconds
+            try:
+                config = self.suggest_config(
+                    trial, framework, concurrency, space_kind, choices
+                )
+            finally:
+                if uses_qlognei:
+                    trial.set_user_attr(
+                        "acquisition_wall_seconds", acquisition_wall_seconds
+                    )
+                    acquisition_wall_seconds = 0.0
             trial.set_user_attr("config", config)
             trial.set_user_attr("phase", phase)
             trial.set_user_attr("concurrency", concurrency)
@@ -1574,7 +1714,7 @@ class Lab:
         valid = self.completed(study)
         scalar = len(study.directions) == 1
         minimizing = study.directions[0].name == "MINIMIZE"
-        return {
+        summary = {
             "study": study.study_name,
             "phase": contract["phase"],
             "target_model": contract["target_model"],
@@ -1601,6 +1741,15 @@ class Lab:
             else None,
             "sampler_semantics": contract["sampler_semantics"],
         }
+        if contract["sampler_settings"].get("botorch_acquisition") == "qlognei":
+            timings = [
+                trial.user_attrs["acquisition_wall_seconds"]
+                for trial in study.trials
+                if "acquisition_wall_seconds" in trial.user_attrs
+            ]
+            summary["acquisition_wall_seconds"] = sum(timings) if timings else None
+            summary["trials_with_acquisition_timing"] = len(timings)
+        return summary
 
     def dominates(self, a, b, directions):
         directions = [d.name if hasattr(d, "name") else str(d) for d in directions]

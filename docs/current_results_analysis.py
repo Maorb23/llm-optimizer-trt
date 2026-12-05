@@ -18,18 +18,10 @@ from optuna.importance import FanovaImportanceEvaluator, PedAnovaImportanceEvalu
 
 from types import SimpleNamespace
 
-def load_collection(root):
+def index_collection(root, *, hash_sources=False):
     ROOT = Path(root).resolve()
     RESULTS = ROOT / 'runs/20261117-143416'
     NOTEBOOKS = ROOT / 'experiments/notebooks/20261117-143416'
-    MIN_RUN_SECONDS = 300
-    # Empty sets mean all. Filters affect analysis, never the raw inventory.
-    FRAMEWORK_FILTER = set()  # {'sglang', 'vllm', 'trtllm'}
-    MODEL_FILTER = set()      # exact contract target_model, including any @artifact
-    VERSION_FILTER = set()   # resolved version labels shown in inventory
-    MIN_IMPORTANCE_TRIALS = 10
-    FANOVA_TREES = 32
-    IMPORTANCE_SEED = 2026
     # Provide only externally verified mappings; collection folder names are not VM evidence.
     VERIFIED_VM_BY_ORIGINAL_RUN = {}  # original run ID: {'vm': '...', 'evidence': '...'}
 
@@ -92,7 +84,7 @@ def load_collection(root):
 
     paths = sorted(set(RESULTS.rglob('*.sqlite3')) | set(RESULTS.rglob('*.db')) | set(RESULTS.rglob('*.sqlite')))
     folders = sorted({p.parent for p in paths} | {p.parent for p in RESULTS.rglob('config.json')})
-    source_hashes = {relative(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    source_hashes = {relative(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths} if hash_sources else {}
     for folder in folders:
         collection = folder.relative_to(RESULTS).parts[0]
         original, marker, suffix = folder.name.partition('__model-')
@@ -186,6 +178,46 @@ def load_collection(root):
         for r in group:
             r['snapshot_conflict'] = len(group) > 1
 
+    return SimpleNamespace(ROOT=ROOT, paths=paths, folders=folders, issues=issues,
+                           raw_studies=raw_studies, unique_studies=unique_studies,
+                           folder_rows=folder_rows, notebook_rows=notebook_rows,
+                           source_hashes=source_hashes)
+
+
+def load_collection(root, *, index=None, scope=None):
+    index = index or index_collection(root, hash_sources=True)
+    ROOT, paths, folders = index.ROOT, index.paths, index.folders
+    issues = list(index.issues)
+    folder_rows, notebook_rows = index.folder_rows, index.notebook_rows
+    source_hashes = index.source_hashes
+    raw_studies, unique_studies = index.raw_studies, index.unique_studies
+    if scope is not None:
+        raw_studies, unique_studies = scope.select(index)
+        folders = sorted({ROOT / r['folder'] for r in raw_studies})
+        paths = sorted({ROOT / r['source'] for r in raw_studies if not r.get('wandb_export')})
+        folder_rows = [r for r in folder_rows if ROOT / r['folder'] in folders]
+
+    def relative(path):
+        return str(path.relative_to(ROOT))
+
+    def digest(value):
+        return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+    def load_json(path):
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            issues.append({'source': relative(path), 'issue': str(exc)})
+            return {}
+
+    MIN_RUN_SECONDS = 300
+    # Empty sets mean all. Filters affect analysis, never the raw inventory.
+    FRAMEWORK_FILTER = set()  # {'sglang', 'vllm', 'trtllm'}
+    MODEL_FILTER = set()      # exact contract target_model, including any @artifact
+    VERSION_FILTER = set()   # resolved version labels shown in inventory
+    MIN_IMPORTANCE_TRIALS = 10
+    FANOVA_TREES = 32
+    IMPORTANCE_SEED = 2026
     inventory = pd.DataFrame([{k:r[k] for k in ['key','source','folder','collection','original_run','suffix',
         'study_name','model','config_model','framework','notebook_version','version_source','vm','vm_evidence',
         'duration_seconds','duration_source','mismatch','provenance']} | {'trials':len(r['trials'])} for r in raw_studies])
@@ -199,11 +231,17 @@ def load_collection(root):
     print(f'Normalized {len(raw_studies)} raw studies in {len(paths)} databases; streaming measured artifacts…', flush=True)
     # Stream full records; retain hashes and scalar metadata rather than large per-request arrays.
     attempt_rows = []
+    studies_by_folder = defaultdict(list)
+    for study in index.raw_studies:
+        studies_by_folder[study['folder']].append(study)
+    selected_keys = {study['key'] for study in raw_studies}
     for folder in folders:
-        local_studies = [r for r in raw_studies if r['folder']==relative(folder)]
+        local_studies = studies_by_folder[relative(folder)]
         for p in sorted(folder.glob('*measured*.jsonl')):
             candidates = [r for r in local_studies if p.name.startswith(r['study_name'] + '-')]
             linked = max(candidates, key=lambda r:len(r['study_name'])) if candidates else None
+            if scope is not None and (linked is None or linked['key'] not in selected_keys):
+                continue
             occurrences = Counter()
             with p.open() as stream:
                 for line_no,line in enumerate(stream,1):
@@ -211,7 +249,7 @@ def load_collection(root):
                         continue
                     try:
                         record = json.loads(line)
-                        fingerprint = digest(record)
+                        fingerprint = (hashlib.sha256(line.encode()).hexdigest() if scope is not None else digest(record))
                         occurrences[fingerprint] += 1
                         metadata = record.get('metadata',{})
                         results = record.get('results',{})
@@ -274,16 +312,21 @@ def load_collection(root):
         if VERSION_FILTER and r['notebook_version'] not in VERSION_FILTER: reasons.append('version filter')
         return reasons
     for r in unique_studies:
-        r['exclusions'] = ([duration_status(r)] if duration_status(r) != 'at least 300 seconds' else []) + extra_reasons(r)
+        reasons = extra_reasons(r)
+        if scope is None and duration_status(r) != 'at least 300 seconds':
+            reasons.insert(0, duration_status(r))
+        r['exclusions'] = reasons
 
     excluded = [r for r in unique_studies if r['exclusions']]
     included = [r for r in unique_studies if not r['exclusions']]
     exclusion_inventory = pd.DataFrame([{'key':r['key'],'study':r['study_name'],'model':r['model'],
         'framework':r['framework'],'duration_seconds':r['duration_seconds'],'duration_source':r['duration_source'],
-        'reasons':'; '.join(r['exclusions']),'sources':r['sources']} for r in excluded])
+        'reasons':'; '.join(r['exclusions']),'sources':r['sources']} for r in excluded],
+        columns=['key', 'study', 'model', 'framework', 'duration_seconds', 'duration_source', 'reasons', 'sources'])
 
-    print(f'Reconciled {len(unique_studies)} studies and {len(unique_attempts)} measured records; matching W&B names…', flush=True)
-    reconcile_names(ROOT, unique_studies, issues)
+    print(f'Reconciled {len(unique_studies)} studies and {len(unique_attempts)} measured records.', flush=True)
+    if scope is None:
+        reconcile_names(ROOT, unique_studies, issues)
     CONTEXT_FIELDS = ['phase','concurrency','workload','target','metrics','directions','constrained',
         'ttft_limit_ms','e2e_limit_ms','space_kind','phase_a_space','expanded_choices','sampling_menu',
         'pruner_class','pruner_settings','budget_trials','budget_gpu_seconds','checkpoint_requests']
@@ -302,7 +345,7 @@ def load_collection(root):
             'contract':{k:c.get(k) for k in CONTEXT_FIELDS},
             'environment':{k:env.get(k) for k in ENV_FIELDS},
             'observed_distributions':{k:sorted(v) for k,v in observed.items()}}
-        ctx = report_group(r)
+        ctx = report_group(r) if scope is None else scope.group(r, context)
         r['context'] = ctx
         contexts[r['key']] = context
         for t in r['trials']:
@@ -320,6 +363,8 @@ def load_collection(root):
             row['candidate'] = (t['state']=='COMPLETE' and len(t['values'])==len(r['directions'])
                 and all(isinstance(v,(int,float)) and math.isfinite(v) for v in t['values'])
                 and (not c.get('constrained') or row['feasible'] is True))
+            if scope is not None:
+                row.update(scope.trial_columns(t))
             trial_rows.append(row)
     trials = pd.DataFrame(trial_rows)
     assert not trials.empty, 'No eligible trials; inspect exclusions or filters'
@@ -350,9 +395,10 @@ def compute_importance(data):
         usable=[]
         for p in names:
             present=[t for t in ts if p in t['params']]
-            ds={canonical(t['distributions'][p]) for t in present}
+            ds={canonical(t['distributions'][p]) for t in present if p in t['distributions']}
             status='included'
             if len(present)!=len(ts): status='conditional: absent in some completed candidates'
+            elif any(p not in t['distributions'] for t in present): status='distribution not recorded'
             elif len(ds)!=1: status='changing distributions'
             elif any(t['distributions'][p]['name'] not in SUPPORTED for t in present):status='unsupported distribution'
             elif len({canonical(t['params'][p]) for t in present})<2:status='constant observed values'
@@ -630,7 +676,7 @@ def group_rows(frame, group):
     return frame.loc[frame.context.map(lambda value: value == group).astype(bool)]
 
 
-def model_summary_tables(trials):
+def model_summary_tables(trials, *, direction=None, result_columns=()):
     """Rank study winners across frameworks and count each eligible study once."""
     data = trials.assign(base_model=trials.model.map(model_heading),
                          metric=trials.context.map(lambda group: group[-1]))
@@ -638,10 +684,10 @@ def model_summary_tables(trials):
     groups = ['section', 'base_model', 'concurrency', 'metric']
     for _, rows in data.groupby(groups, dropna=False):
         metric = rows.metric.iloc[0]
-        direction = 'MINIMIZE' if metric == 'p95_e2e_latency_ms' else 'MAXIMIZE'
-        winners = best_distinct(rows[rows.candidate], [direction], limit=rows.study_key.nunique())
+        objective_direction = direction or ('MINIMIZE' if metric == 'p95_e2e_latency_ms' else 'MAXIMIZE')
+        winners = best_distinct(rows[rows.candidate], [objective_direction], limit=rows.study_key.nunique())
         winners = winners.reindex(columns=[*groups, 'study_key', 'display_name', 'model',
-                                           'framework', 'trial', 'sampler', 'objective'])
+                                           'framework', 'trial', 'sampler', 'objective', *result_columns])
         winners['unit'] = UNITS.get(metric, 'unit unavailable')
         top = winners.head(5).copy()
         top['rank'] = range(1, len(top) + 1)
@@ -650,8 +696,8 @@ def model_summary_tables(trials):
         eligible_counts = winners.groupby('sampler', dropna=False).study_key.nunique().rename('runs_with_result')
         leaders = winners.drop_duplicates('sampler').set_index('sampler')
         sampler_rows = (counts.to_frame().join(eligible_counts).join(leaders[
-            ['objective', 'framework', 'display_name']].rename(columns={'objective': 'best_result'}))
-            .reset_index().sort_values('best_result', ascending=direction == 'MINIMIZE', kind='stable'))
+            ['objective', 'framework', 'display_name', *result_columns]].rename(columns={'objective': 'best_result'}))
+            .reset_index().sort_values('best_result', ascending=objective_direction == 'MINIMIZE', kind='stable'))
         sampler_rows['runs_with_result'] = sampler_rows.runs_with_result.fillna(0).astype(int)
         for column in groups:
             sampler_rows[column] = rows[column].iloc[0]
@@ -662,9 +708,20 @@ def model_summary_tables(trials):
 
 class Report:
     """Compute once, then pass complete section/model/framework/concurrency selections."""
-    def __init__(self, root):
+    OBJECTIVE_TABLES = (
+        ('Trial outcomes', 'outcomes'),
+        ('Objective statistics', 'objective_overall'),
+        ('Objective statistics by sampler and seed', 'objective_stats'),
+        ('Best distinct runs', 'rankings'),
+        ('Execution and timing coverage', 'timing_coverage'),
+        ('Startup and serving timings (variance in s²)', 'timing_stats'),
+        ('Recorded serving metrics', 'serving_stats'),
+        ('Benchmark-window telemetry coverage', 'telemetry_summary'),
+        ('Per-study importance coverage', 'importance_counts'),
+    )
+    def __init__(self, root, *, data=None):
         print('Reading and reconciling November 17 collection…', flush=True)
-        self.data = d = load_collection(root)
+        self.data = d = data if data is not None else load_collection(root)
         print(f'Eligible: {len(d.main_studies)} studies; extracting telemetry…', flush=True)
         self.runs = pd.DataFrame([{k: r.get(k) for k in ['key', 'section', 'model', 'framework', 'notebook_version',
             'context', 'display_name', 'name_source', 'name_evidence', 'classification_reason', 'wandb_id', 'wandb_url',
@@ -706,7 +763,7 @@ class Report:
             trials=outcomes.sum(axis=1),
             eligible_completed=self.trials.groupby('context').candidate.sum(),
         ).reset_index()
-        self.model_rankings, self.model_samplers = model_summary_tables(self.trials)
+        self.model_rankings, self.model_samplers = self._model_tables()
         self.timings, self.pressure, self.execution_details, self.schema = extract_execution(d)
         good = self.timings[self.timings.status.eq('complete') & self.timings.value.notna()]
         coverage_rows = []
@@ -750,6 +807,12 @@ class Report:
                 ('Deduplicated', d.unique_studies, (388, 7602, 6000)), ('Eligible', d.main_studies, (371, 7417, 5868))]])
 
         self._compute_audit()
+
+    def _model_tables(self):
+        return model_summary_tables(self.trials)
+
+    def _present(self, frame):
+        return frame
 
     def _compute_audit(self):
         self.exclusion_counts = self.data.exclusion_inventory.groupby('reasons', dropna=False).size().rename('runs').reset_index()
@@ -839,22 +902,16 @@ class Report:
             self.show_objective(group)
 
     def show_objective(self, group):
-        for label, frame in [
-            ('Trial outcomes', self.outcomes),
-            ('Objective statistics', self.objective_overall),
-            ('Objective statistics by sampler and seed', self.objective_stats),
-            ('Best distinct runs', self.rankings),
-            ('Execution and timing coverage', self.timing_coverage),
-            ('Startup and serving timings (variance in s²)', self.timing_stats),
-            ('Recorded serving metrics', self.serving_stats),
-            ('Benchmark-window telemetry coverage', self.telemetry_summary),
-            ('Per-study importance coverage', self.importance_counts),
-        ]:
+        for label, name in self.OBJECTIVE_TABLES:
             display(Markdown(f'**{label}**'))
-            table(group_rows(frame, group).drop(columns='context'))
+            self.show_group_table(group, name)
         self.plot_trial_behavior(group)
         self.plot_overall(group)
         self.show_details(group)
+
+    def show_group_table(self, group, name):
+        frame = group_rows(getattr(self, name), group).drop(columns='context')
+        table(self._present(frame))
 
     def plot_trial_behavior(self, group):
         values = group_rows(self.objectives, group)
@@ -890,6 +947,10 @@ class Report:
         finish_plot(fig)
 
     def plot_overall(self, ctx):
+        self.plot_objective_distribution(ctx)
+        self.plot_benchmark_telemetry(ctx)
+
+    def plot_objective_distribution(self, ctx, *, show_empty=False):
         values = group_rows(self.objectives, ctx)
         if not values.empty:
             groups = list(values.groupby(['sampler', 'seed'], dropna=False))
@@ -899,6 +960,10 @@ class Report:
             ax.tick_params(axis='x', rotation=20)
             ax.set(title=objective_heading(ctx[-1]), ylabel=values.unit.iloc[0])
             finish_plot(fig)
+        elif show_empty:
+            display(Markdown('No eligible completed trials for this objective.'))
+
+    def plot_benchmark_telemetry(self, ctx, *, show_empty=False):
         telemetry = group_rows(self.telemetry_summary, ctx)
         usable = telemetry[telemetry.time_weighted_avg.notna()]
         if not usable.empty:
@@ -909,6 +974,8 @@ class Report:
                 ax.set(title=f'{row.metric}\n{row.method} / {row.aggregation}', ylabel=row.unit)
             fig.suptitle('Benchmark window')
             finish_plot(fig)
+        elif show_empty:
+            display(Markdown('No usable benchmark-window telemetry for this objective.'))
 
     def show_details(self, group):
         selected = group_rows(self.runs, group)
@@ -927,7 +994,7 @@ class Report:
             ('fANOVA and PED-ANOVA estimates', group_rows(self.importance_pairs, group)),
         ]
         closed_toggle(f'Show all runs ({len(selected)} runs, {len(trials)} trials)',
-                      ''.join(details_table(title, frame.drop(columns='context')) for title, frame in frames))
+                      ''.join(details_table(title, self._present(frame.drop(columns='context'))) for title, frame in frames))
 
     def show_audit(self, include_heading=True):
         if include_heading:

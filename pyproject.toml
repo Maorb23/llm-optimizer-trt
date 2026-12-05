@@ -25,6 +25,9 @@ llm-optimizer = "llm_optimizer.cli:cli"
 
 
 [project.optional-dependencies]
+botorch = [
+    "optuna-integration[botorch]>=4,<5",
+]
 dataset = [
     "datasets>=3",
     "transformers>=4.45",
