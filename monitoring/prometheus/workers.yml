@@ -1,0 +1,7 @@
+groups:
+  - name: workers
+    rules:
+      - record: worker:gpu_utilization:mean
+        expr: avg by (worker) (DCGM_FI_DEV_GPU_UTIL * on(UUID) group_left(worker) llm_worker_gpu_info)
+      - record: worker:gpu_memory_mib:sum
+        expr: sum by (worker) (DCGM_FI_DEV_FB_USED * on(UUID) group_left(worker) llm_worker_gpu_info)

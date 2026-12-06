@@ -179,6 +179,16 @@ def configure_hf_models(
         return str(snapshot), revision
 
     target_path, resolved_target = download_pinned(target_model_id, target_revision)
+    if context.get("worker_config") is not None:
+        import importlib
+        worker = context["worker_config"]
+        worker.assert_environment()
+        if not context.get("worker_lock_owned"):
+            raise RuntimeError("Model setup requires worker lock ownership")
+        adapter = importlib.import_module(f"llm_optimizer.experiment.{framework}_policy_v3")
+        adapter.validate_parallel_model(target_path, context["parallelism_resolutions"][framework])
+        from .parallelism import reject_parallelism_overrides
+        reject_parallelism_overrides(fixed_server, adapter.PARALLELISM_ALIASES)
     draft_path, resolved_draft = None, None
     if draft_enabled:
         draft_path, resolved_draft = download_pinned(draft_model_id, draft_revision)
@@ -283,6 +293,14 @@ def configure_hf_models(
         "draft_path": draft_path,
         "speculative_decoding": profile.get("speculative_decoding"),
     }
+    if context.get("worker_config") is not None:
+        from .multi_gpu_checks import allocation
+        summary["multi_gpu"] = {
+            "worker": context["worker_config"].name,
+            "allocation": allocation(context["worker_config"]),
+            "resolution": context["parallelism_resolutions"][framework].identity(),
+            "inference_port": context["worker_config"].inference_port,
+        }
     if native_config_path:
         summary["native_config_path"] = native_config_path
     (RUN_DIR / f"hf-{framework}-models.json").write_text(json.dumps(summary, indent=2))

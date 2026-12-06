@@ -85,6 +85,8 @@ def run_single_configuration(
     )
     error = None
     result = None
+    from .multi_gpu_checks import begin_attempt, ready_attempt, finish_attempt
+    multi_gpu_state = begin_attempt(workload_metadata or {})
     try:
         telemetry.data["config"] = construct_result_config(
             benchmark_settings, framework
@@ -98,6 +100,7 @@ def run_single_configuration(
             server_process = start_server(
                 full_server_cmd, server_env, ready_url, mute_server
             )
+        ready_attempt(multi_gpu_state, server_process, telemetry)
         backend = (
             predefined.get_framework_spec(framework).benchmark_backend
             if framework
@@ -189,6 +192,7 @@ def run_single_configuration(
                         terminate_process_top_down(server_process)
                     finally:
                         _close_server_log(server_process)
+            finish_attempt(multi_gpu_state, framework, workload_metadata or {}, telemetry)
         except BaseException as cleanup_error:
             telemetry.data["cleanup_error"] = str(cleanup_error)
             if error is not None:
@@ -244,7 +248,8 @@ class RepositoryBenchmarkV3(RepositoryBenchmark):
 
         from .vllm_policy_v3 import V3_SERVER_CONFIGS
 
-        SERVER_CONFIGS = {**SERVER_CONFIGS, "vllm": V3_SERVER_CONFIGS}
+        from .multi_gpu import native_registry
+        SERVER_CONFIGS = {**SERVER_CONFIGS, "vllm": native_registry(self._context, V3_SERVER_CONFIGS)}
 
         if framework != self.framework or concurrency != self.concurrency:
             raise ValueError("Benchmark framework/concurrency differs from the study.")
@@ -284,6 +289,9 @@ class RepositoryBenchmarkV3(RepositoryBenchmark):
                             )
                         )
                 settings = construct_benchmark_settings(args, framework)
+                if getattr(self._context, "worker_config", None):
+                    from .multi_gpu_checks import audit_settings
+                    audit_settings(self, settings)
                 settings["server_cmd_args"] = [
                     shlex.quote(arg) for arg in settings["server_cmd_args"]
                 ]

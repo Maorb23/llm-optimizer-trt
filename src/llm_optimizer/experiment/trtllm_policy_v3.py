@@ -15,10 +15,15 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 
-from llm_optimizer.predefined.trtllm import NATIVE_CONFIG_FIELDS, SERVER_CONFIGS
+from llm_optimizer.predefined.trtllm import (
+    NATIVE_CONFIG_FIELDS,
+    PARAMETER_MAPPING,
+    SERVER_CONFIGS,
+)
 
 from .phase1 import ExplicitLab, Phase1Runner
 from .telemetry_trtllm_v3 import DEFAULT_TELEMETRY, unavailable_telemetry
@@ -201,7 +206,7 @@ class TRTLLMLabV3(ExplicitLab):
     def serialize_engine_config(self, framework, concurrency, config):
         import yaml
 
-        native = copy.deepcopy(config)
+        native = multi_gpu_native(self, copy.deepcopy(config))
         forbidden = {
             "quantization",
             "kv_cache_dtype",
@@ -247,7 +252,8 @@ class TRTLLMLabV3(ExplicitLab):
             native["num_serve_frontends"] = 1
             native["enable_iter_perf_stats"] = True
         if self.RUN_REAL_GPU:
-            verify_runtime()
+            if not getattr(self, "worker_config", None):
+                verify_runtime()
             from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
             TorchLlmArgs(**{**native, "model": self.MODEL_SNAPSHOTS["A"]})
@@ -261,7 +267,8 @@ class TRTLLMLabV3(ExplicitLab):
         path.write_text(yaml.safe_dump(nested, sort_keys=True))
         native["config"] = str(path)
         for key, value in native.items():
-            if key not in V3_SERVER_CONFIGS:
+            from .multi_gpu import native_registry
+            if key not in native_registry(self, V3_SERVER_CONFIGS):
                 raise ValueError(f"Unknown TRT CLI field: {key}")
             if value is None or value is False or isinstance(value, (dict, list)):
                 raise ValueError(f"Unsupported CLI value: {key}={value}")
@@ -439,26 +446,19 @@ class TRTLLMRunnerV3(Phase1Runner):
             DEFAULT_OPTIONAL_PARAMS if optional_params is None else optional_params
         )
         telemetry = {**DEFAULT_TELEMETRY, **(telemetry_options or {})}
+        if kwargs.get("worker_config") is not None:
+            telemetry["enabled"] = False
         validate_options(optional, telemetry)
         settings = copy.deepcopy(settings)
         if settings["frameworks"] != ["trtllm"]:
             raise ValueError("TRT v3 is a dedicated TRT runner")
-        if settings["run_real_gpu"]:
+        if settings["run_real_gpu"] and kwargs.get("worker_config") is None:
             verify_runtime()
         identity = {
             "adapter": "trtllm-v3-1.4.0rc3",
             "optional_params": optional,
             "telemetry": telemetry,
-            "implementation_sha256": {
-                name: hashlib.sha256(
-                    Path(__file__).with_name(name).read_bytes()
-                ).hexdigest()
-                for name in (
-                    "trtllm_policy_v3.py",
-                    "runtime_trtllm_v3.py",
-                    "telemetry_trtllm_v3.py",
-                )
-            },
+            "implementation_sha256": LEGACY_IMPLEMENTATION_SHA256,
         }
         for frameworks in settings["real_preflight"].values():
             frameworks["trtllm"]["trtllm_v3"] = identity
@@ -468,8 +468,176 @@ class TRTLLMRunnerV3(Phase1Runner):
         self.lab.telemetry_options = telemetry
         from .runtime_trtllm_v3 import RepositoryBenchmarkV3
 
-        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab)
+        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab, **self.worker_benchmark_kwargs)
         original_logger = self.lab.NotebookWandbLogger
         self.lab.NotebookWandbLogger = lambda study, contract: V3Logger(
             original_logger(study, contract), contract
         )
+
+
+# Frozen legacy identities; opt-in capability execution has its own revision.
+LEGACY_IMPLEMENTATION_SHA256 = {'trtllm_policy_v3.py': '1ed1be197019ace1808d47a5dab8cff5a842e9248d313ad57b9a9e1a5975fa0f', 'runtime_trtllm_v3.py': '43703fbfd8aba8963484876f34f433b39dae962687101b90e95b9e8101a01684', 'telemetry_trtllm_v3.py': '103d23c0c1a156e4537bf01d10e20ff89e0164dafc53fbd97daa0b651c80fd75'}
+PARALLELISM_ALIASES = {'tp': (PARAMETER_MAPPING['tensor_parallel'], 'tensor_parallel_size'), 'pp': ('pp_size', 'pipeline_parallel_size'), 'dp': ('enable_attention_dp',), 'ep': ('ep_size', 'moe_expert_parallel_size'), 'cp': ('cp_size', 'context_parallel_size')}
+
+
+def resolve_parallelism(config, capabilities=None):
+    from .parallelism import UnsupportedParallelism, adapter_revision, resolve_native
+    from .parallelism_discovery import discover
+    capabilities = capabilities or discover('trtllm',
+        [n for values in PARALLELISM_ALIASES.values() for n in values])
+    if config.dp != 1 or config.ep > config.tp or config.tp % config.ep:
+        raise UnsupportedParallelism("TRT DP allocation unverified; EP must divide TP")
+    return resolve_native(config, capabilities, PARALLELISM_ALIASES,
+                          allocation=lambda p: p.tp * p.pp * p.cp,
+                          revision=adapter_revision(__file__),
+                          telemetry={"engine_metrics": False})
+
+
+def multi_gpu_native(lab, config):
+    from .multi_gpu import native_settings
+    return native_settings(lab, config, PARALLELISM_ALIASES)
+
+
+def sharding_evidence(log, resolution):
+    from .multi_gpu_checks import require_rank_evidence
+    return require_rank_evidence(log, (r"\brank[ =:]*(\d+)\b", r"\bTP[ _-]?(\d+)\b"),
+                                 resolution["gpu_count"])
+
+
+# ModelOpt artifact validation shared with the multi-GPU notebook.
+import struct
+
+
+def _file_sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+def _fp8_export_metadata(directory):
+    directory = Path(directory)
+    config = json.loads((directory / "config.json").read_text())
+    quant = config.get("quantization_config") or {}
+    auxiliary = directory / "hf_quant_config.json"
+    if auxiliary.exists():
+        quant = {"config": quant, "hf_quant_config": json.loads(auxiliary.read_text())}
+    if "FP8" not in json.dumps(quant).upper():
+        raise ValueError("Export metadata does not identify FP8 quantization")
+    weights = sorted(directory.glob("*.safetensors"))
+    if not weights:
+        raise ValueError("No exported safetensors weights found")
+    headers = []
+    has_fp8 = False
+    for path in weights:
+        with path.open("rb") as handle:
+            header_length = struct.unpack("<Q", handle.read(8))[0]
+            if header_length > 100_000_000:
+                raise ValueError("Invalid safetensors header")
+            raw = handle.read(header_length)
+            header = json.loads(raw)
+        has_fp8 |= any(isinstance(v, dict) and str(v.get("dtype", "")).startswith("F8")
+                       for k, v in header.items() if k != "__metadata__")
+        headers.append([path.name, path.stat().st_size, hashlib.sha256(raw).hexdigest()])
+    if not has_fp8:
+        raise ValueError("Export has no FP8-stored tensors; refusing to relabel BF16 weights")
+    identity = {"config_sha256": _file_sha(directory / "config.json"),
+                "quantization": quant, "weight_headers": headers}
+    identity["artifact_id"] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return identity
+
+def validate_fp8_checkpoint(directory, source):
+    directory, source = Path(directory).resolve(), Path(source).resolve()
+    manifest_path = directory / "phase1-fp8-export.json"
+    if not manifest_path.is_file():
+        raise ValueError("Run the FP8 preparation cell first; completed export manifest is missing")
+    manifest = json.loads(manifest_path.read_text())
+    if manifest["source_snapshot"] != str(source) or manifest["source_config_sha256"] != _file_sha(source / "config.json"):
+        raise ValueError("FP8 export belongs to a different pinned BF16 source")
+    identity = _fp8_export_metadata(directory)
+    if identity != manifest["checkpoint"]:
+        raise ValueError("Export changed since completion; use a new export directory")
+    return manifest
+
+
+
+def verify_multi_gpu_precision(values, precision_choices):
+    from .phase1 import verify_precision
+    checked = copy.deepcopy(values)
+    if values["run_real_gpu"] and precision_choices:
+        weights = precision_choices["trtllm"]["weight_precision"]
+        if len(weights) != 1:
+            raise ValueError("Use one TRT weight checkpoint per campaign")
+        if weights == ["fp8"]:
+            artifact = validate_fp8_checkpoint(values["model_snapshots"]["B"], values["model_snapshots"]["A"])
+            profile = values["real_preflight"]["B"]["trtllm"]
+            if profile.get("weight_artifact") != artifact:
+                raise ValueError("FP8 checkpoint differs from preflight identity")
+            checked["model_snapshots"]["B"] = values["model_snapshots"]["A"]
+    verify_precision(checked, precision_choices)
+
+
+def validate_parallel_model(model_path, resolution):
+    from .parallelism import validate_transformer_partition
+    validate_transformer_partition(model_path, resolution.requested)
+
+
+def prepare_fp8_checkpoint(runner, *, checkpoint, source_snapshot, modelopt_root,
+                           model, source_revision, run_export=False,
+                           calibration_samples=128, sequence_length=512,
+                           dataset="cnn_dailymail"):
+    """Explicit one-time ModelOpt preparation using the worker allocation/lock."""
+    export_dir = Path(checkpoint).resolve()
+    source = Path(source_snapshot).resolve()
+    if run_export:
+        if export_dir.exists() and any(export_dir.iterdir()):
+            raise ValueError("Export directory is not empty; reuse it or choose a new path")
+        scripts = [Path(modelopt_root) / "examples" / layout / "hf_ptq.py"
+                   for layout in ("hf_ptq", "llm_ptq")]
+        script = next((s for s in scripts if s.is_file()), None)
+        if script is None:
+            raise ValueError("Set modelopt_root to an existing NVIDIA Model-Optimizer checkout")
+        # Record the exact checkout; never install/upgrade dependencies in benchmark cells.
+        revision = subprocess.check_output(["git", "-C", str(modelopt_root), "rev-parse", "HEAD"], text=True).strip()
+        help_result = subprocess.run(
+            [sys.executable, str(script), "--help"], cwd=script.parent,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if help_result.returncode:
+            print(help_result.stdout, flush=True)
+            raise RuntimeError(
+                "ModelOpt export script failed before calibration. See output above; "
+                "check example dependencies against the installed ModelOpt/TRT environment "
+                "before changing packages.")
+        help_text = help_result.stdout
+        command = [sys.executable, str(script), "--pyt_ckpt_path", str(source),
+                   "--qformat", "fp8", "--kv_cache_qformat", "fp8",
+                   "--export_path", str(export_dir), "--calib_size", str(calibration_samples),
+                   "--batch_size", "1", "--dataset", dataset]
+        if "--calib_seq" in help_text:
+            command += ["--calib_seq", str(sequence_length)]
+        else:
+            raise ValueError("ModelOpt example lacks --calib_seq; use a compatible checkout")
+        if "--export_fmt" in help_text:
+            command += ["--export_fmt", "hf"]
+        advertised = set(re.findall(r"--[a-z][a-z0-9_-]*", help_text))
+        missing = {x for x in command if x.startswith("--")} - advertised
+        if missing:
+            raise ValueError(f"ModelOpt example lacks required options: {sorted(missing)}")
+        print("One-time calibration/export:", shlex.join(command))
+        # Same VM lock as optimization; prevent concurrent GPU owners.
+        with runner.lock():
+            subprocess.run(command, cwd=script.parent, check=True)
+        identity = _fp8_export_metadata(export_dir)
+        manifest = {"source_model": model, "source_snapshot": str(source),
+                    "source_revision": source_revision,
+                    "source_config_sha256": _file_sha(source / "config.json"),
+                    "modelopt_version": importlib.metadata.version("nvidia-modelopt"),
+                    "modelopt_commit": revision, "export_command": command,
+                    "checkpoint": identity}
+        (export_dir / "phase1-fp8-export.json").write_text(json.dumps(manifest, indent=2))
+    artifact = validate_fp8_checkpoint(export_dir, source)
+    return artifact
+
+
+def worker_environment(worker):
+    # MPI owns ephemeral communication ports; do not pretend MASTER_PORT
+    # controls an MPI installation. Static port semantics must be verified first.
+    if worker.internal_ports:
+        raise ValueError("Static TRT MPI communication ports are not established by this adapter")
+    return {}

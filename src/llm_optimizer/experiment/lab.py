@@ -468,6 +468,7 @@ class RepositoryBenchmark:
         run_label="search",
         *,
         _context,
+        inference_port=None,
     ):
         preparation_started = time.perf_counter()
         self._context = _context
@@ -515,7 +516,14 @@ class RepositoryBenchmark:
             )
         self.spec = get_framework_spec(framework)
         self.host = "127.0.0.1"
-        self.port = self.spec.default_port
+        self.port = self.spec.default_port if inference_port is None else inference_port
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("Invalid inference port")
+        if inference_port is not None:
+            self.environment["inference_port"] = self.port
+        if getattr(self._context, "worker_config", None):
+            from .multi_gpu_checks import benchmark_preflight
+            benchmark_preflight(self)
         workload_args = {
             **self.workload,
             "model": self.model,

@@ -31,10 +31,17 @@ def is_campaign(path):
     )
 
 
-def archive_campaigns(archive):
+def archive_campaigns(archive, bucket_name=None):
     campaigns = {}
     if archive.is_dir():
-        for bucket in sorted(archive.glob("phase1_*")):
+        # Phase 2 VMs may independently resume copies of the same campaign.
+        # Keep their histories separate; retain the legacy global lookup by default.
+        buckets = (
+            [archive / bucket_name]
+            if bucket_name and os.environ.get("VM_RUNS_BUCKET_ONLY") == "1"
+            else sorted(archive.glob("phase1_*"))
+        )
+        for bucket in buckets:
             if bucket.is_dir():
                 for path in sorted(bucket.iterdir()):
                     if is_campaign(path):
@@ -178,7 +185,7 @@ def archive_candidates(name, campaign, campaigns, artifacts):
 
 
 def select_entries(inventory, receipt, archive, bucket, label, basis):
-    campaigns = archive_campaigns(archive)
+    campaigns = archive_campaigns(archive, bucket)
     artifacts = archive / bucket / "_vm_artifacts" / label
     selected = []
     basis.mkdir()
@@ -305,7 +312,7 @@ def merge_entries(source, archive, bucket_name, label, inventory, names):
     bucket = archive / bucket_name
     bucket.mkdir(parents=True, exist_ok=True)
     root_files = bucket / "_vm_artifacts" / label
-    campaigns = archive_campaigns(archive)
+    campaigns = archive_campaigns(archive, bucket_name)
     artifacts = []
     failed = False
     for name in names:

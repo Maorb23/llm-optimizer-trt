@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import importlib.metadata
 import math
 import shlex
 import subprocess
 import sys
 from functools import partial
-from pathlib import Path
 
 from llm_optimizer.args import Arg, ArgConfig, ArgScope
+from llm_optimizer.predefined.sglang import PARAMETER_MAPPING
 from llm_optimizer.predefined.sglang import SERVER_CONFIGS as LEGACY_SERVER_CONFIGS
 
 from .phase1 import ExplicitLab, Phase1Runner
@@ -245,7 +244,7 @@ class SGLangLabV3(ExplicitLab):
         if "cuda_graph_config" in config:
             config.pop("cuda_graph_backend_decode", None)
             config.pop("cuda_graph_backend_prefill", None)
-        return super().serialize_engine_config(framework, concurrency, config)
+        return super().serialize_engine_config(framework, concurrency, multi_gpu_native(self, config))
 
     def record_measurement(self, trial, measurement, concurrency):
         super().record_measurement(trial, measurement, concurrency)
@@ -267,7 +266,7 @@ class SGLangLabV3(ExplicitLab):
             trial.set_user_attr("configured_client_concurrency", concurrency)
 
     def benchmark_for(self, phase, framework, concurrency, run_label, **kwargs):
-        if self.RUN_REAL_GPU:
+        if self.RUN_REAL_GPU and not getattr(self, "worker_config", None):
             verify_runtime()
         return super().benchmark_for(phase, framework, concurrency, run_label, **kwargs)
 
@@ -398,22 +397,13 @@ class SGLangRunnerV3(Phase1Runner):
         settings = copy.deepcopy(settings)
         if settings["frameworks"] != ["sglang"]:
             raise ValueError("SGLang v3 is a dedicated SGLang runner")
-        if settings["run_real_gpu"]:
+        if settings["run_real_gpu"] and kwargs.get("worker_config") is None:
             verify_runtime()
         identity = {
             "adapter": "sglang-v3",
             "optional_params": optional,
             "telemetry": telemetry,
-            "implementation_sha256": {
-                name: hashlib.sha256(
-                    Path(__file__).with_name(name).read_bytes()
-                ).hexdigest()
-                for name in (
-                    "sglang_policy_v3.py",
-                    "runtime_sglang_v3.py",
-                    "telemetry_sglang_v3.py",
-                )
-            },
+            "implementation_sha256": LEGACY_IMPLEMENTATION_SHA256,
         }
         for frameworks in settings["real_preflight"].values():
             frameworks["sglang"]["sglang_v3"] = identity
@@ -423,8 +413,72 @@ class SGLangRunnerV3(Phase1Runner):
         self.lab.telemetry_options = telemetry
         from .runtime_sglang_v3 import RepositoryBenchmarkV3
 
-        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab)
+        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab, **self.worker_benchmark_kwargs)
         original_logger = self.lab.NotebookWandbLogger
         self.lab.NotebookWandbLogger = lambda study, contract: V3Logger(
             original_logger(study, contract), contract
         )
+
+
+# Frozen legacy identities; opt-in capability execution has its own revision.
+LEGACY_IMPLEMENTATION_SHA256 = {'sglang_policy_v3.py': '830319b07871cd03fc651a627f2dffa3546be55977da3db2043b5ecdae9e2dce', 'runtime_sglang_v3.py': '14d7c1cb4941ed95167087fda09ab8eee094ad064781e34bcaf9327ef9ecb6a1', 'telemetry_sglang_v3.py': '2fdd80ffd51683f34193f14cc53a5dc4fe9ce764813797769ab2b60b95deb497'}
+PARALLELISM_ALIASES = {'tp': (PARAMETER_MAPPING['tensor_parallel'], 'tensor_parallel_size'), 'pp': ('pp_size', 'pipeline_parallel_size'), 'dp': ('dp_size', 'data_parallel_size'), 'ep': ('ep_size', 'expert_parallel_size'), 'cp': ('attn_cp_size', 'cp_size', 'context_parallel_size')}
+
+
+def resolve_parallelism(config, capabilities=None):
+    from .parallelism import UnsupportedParallelism, adapter_revision, resolve_native
+    from .parallelism_discovery import discover
+    capabilities = capabilities or discover('sglang',
+        [n for values in PARALLELISM_ALIASES.values() for n in values] +
+        (["enable_dp_attention"] if config.dp > 1 else []))
+    if config.tp % config.dp or config.tp % config.ep or config.cp != 1:
+        raise UnsupportedParallelism("SGLang DP/EP must divide TP; CP allocation unverified")
+    resolution = resolve_native(config, capabilities, PARALLELISM_ALIASES,
+                                allocation=lambda p: p.tp * p.pp,
+                                revision=adapter_revision(__file__),
+                                telemetry={"engine_metrics": True})
+    if config.dp > 1:
+        parameter = capabilities.parameters.get("enable_dp_attention")
+        if parameter is None or parameter.kind != "bool" or not parameter.cli_available:
+            raise UnsupportedParallelism("SGLang DP requires verified --enable-dp-attention")
+        from dataclasses import replace
+        resolution = replace(resolution, native={**resolution.native, "enable_dp_attention": True})
+    return resolution
+
+
+def multi_gpu_native(lab, config):
+    from .multi_gpu import native_settings
+    return native_settings(lab, config, PARALLELISM_ALIASES)
+
+
+def sharding_evidence(log, resolution):
+    from .multi_gpu_checks import require_rank_evidence
+    return require_rank_evidence(log, (r"\brank[ =:]*(\d+)\b", r"\bTP[ _-]?(\d+)\b"),
+                                 resolution["gpu_count"])
+
+
+def validate_parallel_model(model_path, resolution):
+    from .parallelism import validate_transformer_partition
+    validate_transformer_partition(model_path, resolution.requested)
+
+
+def worker_environment(worker):
+    if len(worker.internal_ports) > 1:
+        raise ValueError("SGLang adapter accepts one NCCL bootstrap port")
+    return {}
+
+
+def worker_native_settings(worker, capabilities):
+    if not worker.internal_ports:
+        return {}
+    if "--nccl-port" not in capabilities.help_text:
+        raise ValueError("Installed SGLang does not expose --nccl-port")
+    return {"nccl_port": worker.internal_ports[0]}
+
+
+def verify_multi_gpu_precision(values, precision_choices):
+    from .phase1 import verify_precision
+    verify_precision(values, precision_choices)
+
+
+WORKER_PARAMETERS = ("nccl_port",)

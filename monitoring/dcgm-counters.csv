@@ -1,0 +1,6 @@
+# Standard sampling only; no DCGM profiling counters.
+DCGM_FI_DEV_GPU_UTIL, gauge, GPU utilization percent
+DCGM_FI_DEV_FB_USED, gauge, Used framebuffer MiB
+DCGM_FI_DEV_FB_FREE, gauge, Free framebuffer MiB
+DCGM_FI_DEV_GPU_TEMP, gauge, Temperature Celsius
+DCGM_FI_DEV_POWER_USAGE, gauge, Power Watts

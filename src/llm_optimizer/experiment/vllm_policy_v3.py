@@ -2,17 +2,17 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import importlib.metadata
 import math
 import shlex
 import subprocess
 import sys
 from functools import partial
-from pathlib import Path
 
 from llm_optimizer.args import Arg, ArgConfig, ArgScope
+from llm_optimizer.predefined.vllm import PARAMETER_MAPPING
 from llm_optimizer.predefined.vllm import SERVER_CONFIGS as LEGACY_SERVER_CONFIGS
+
 from .phase1 import ExplicitLab, Phase1Runner
 from .telemetry_vllm_v3 import DEFAULT_TELEMETRY, unavailable_telemetry
 
@@ -126,6 +126,7 @@ class VLLMLabV3(ExplicitLab):
         return menu
 
     def serialize_engine_config(self, framework, concurrency, config):
+        config = multi_gpu_native(self, config)
         native = super().serialize_engine_config(framework, concurrency, config)
         if "no_enable_prefix_caching" in native:
             native["disable_prefix_caching"] = native.pop("no_enable_prefix_caching")
@@ -140,7 +141,7 @@ class VLLMLabV3(ExplicitLab):
         trial.set_user_attr("request_throughput", execution.get("request_throughput"))
 
     def benchmark_for(self, phase, framework, concurrency, run_label, **kwargs):
-        if self.RUN_REAL_GPU:
+        if self.RUN_REAL_GPU and not getattr(self, "worker_config", None):
             verify_runtime()
         return super().benchmark_for(phase, framework, concurrency, run_label, **kwargs)
 
@@ -251,22 +252,13 @@ class VLLMRunnerV3(Phase1Runner):
         settings = copy.deepcopy(settings)
         if settings["frameworks"] != ["vllm"]:
             raise ValueError("VLLM v3 is a dedicated VLLM runner")
-        if settings["run_real_gpu"]:
+        if settings["run_real_gpu"] and kwargs.get("worker_config") is None:
             verify_runtime()
         identity = {
             "adapter": "vllm-v3",
             "optional_params": optional,
             "telemetry": telemetry,
-            "implementation_sha256": {
-                name: hashlib.sha256(
-                    Path(__file__).with_name(name).read_bytes()
-                ).hexdigest()
-                for name in (
-                    "vllm_policy_v3.py",
-                    "runtime_vllm_v3.py",
-                    "telemetry_vllm_v3.py",
-                )
-            },
+            "implementation_sha256": LEGACY_IMPLEMENTATION_SHA256,
         }
         for frameworks in settings["real_preflight"].values():
             frameworks["vllm"]["vllm_v3"] = identity
@@ -276,8 +268,54 @@ class VLLMRunnerV3(Phase1Runner):
         self.lab.telemetry_options = telemetry
         from .runtime_vllm_v3 import RepositoryBenchmarkV3
 
-        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab)
+        self.lab.RepositoryBenchmark = partial(RepositoryBenchmarkV3, _context=self.lab, **self.worker_benchmark_kwargs)
         original_logger = self.lab.NotebookWandbLogger
         self.lab.NotebookWandbLogger = lambda study, contract: V3Logger(
             original_logger(study, contract), contract
         )
+
+
+# Frozen legacy identities; opt-in capability execution has its own revision.
+LEGACY_IMPLEMENTATION_SHA256 = {'vllm_policy_v3.py': '2dc99772434e6114126a1a4ef46ecc930f1e89f18fb74e85e5a286ba6966267f', 'runtime_vllm_v3.py': '0d4e8acfc10d68afa90d0c2f6e4bb46eebaffe1080b8fc9979e15f1eae552545', 'telemetry_vllm_v3.py': '9095f2d4e097ed62158d08fafdace90db4a9df266f64077d73180ebacde0f83a'}
+PARALLELISM_ALIASES = {'tp': (PARAMETER_MAPPING['tensor_parallel'],), 'pp': ('pipeline_parallel_size',), 'dp': ('data_parallel_size',), 'ep': ('enable_expert_parallel',), 'cp': ('decode_context_parallel_size',)}
+
+
+def resolve_parallelism(config, capabilities=None):
+    from .parallelism import UnsupportedParallelism, adapter_revision, resolve_native
+    from .parallelism_discovery import discover
+    capabilities = capabilities or discover('vllm',
+        [n for values in PARALLELISM_ALIASES.values() for n in values])
+    if config.cp > 1 and config.tp % config.cp:
+        raise UnsupportedParallelism("vLLM CP must divide TP")
+    return resolve_native(config, capabilities, PARALLELISM_ALIASES,
+                          allocation=lambda p: p.tp * p.pp * p.dp,
+                          revision=adapter_revision(__file__),
+                          telemetry={"engine_metrics": True})
+
+
+def multi_gpu_native(lab, config):
+    from .multi_gpu import native_settings
+    return native_settings(lab, config, PARALLELISM_ALIASES)
+
+
+def sharding_evidence(log, resolution):
+    from .multi_gpu_checks import require_rank_evidence
+    return require_rank_evidence(log, (r"\brank[ =:]*(\d+)\b", r"\bTP[ _-]?(\d+)\b"),
+                                 resolution["gpu_count"])
+
+
+def validate_parallel_model(model_path, resolution):
+    from .parallelism import validate_transformer_partition
+    validate_transformer_partition(model_path, resolution.requested)
+
+
+def worker_environment(worker):
+    # VLLM_PORT seeds the engine's internal distributed communication ports.
+    if len(worker.internal_ports) > 1:
+        raise ValueError("vLLM adapter accepts one internal port seed")
+    return {"VLLM_PORT": str(worker.internal_ports[0])} if worker.internal_ports else {}
+
+
+def verify_multi_gpu_precision(values, precision_choices):
+    from .phase1 import verify_precision
+    verify_precision(values, precision_choices)

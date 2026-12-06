@@ -118,11 +118,15 @@ class RuntimeV4:
         timeout_s=600,
         telemetry_options=None,
         transport=None,
+        gpu_count=1,
     ):
         if concurrency < 1 or timeout_s <= 0 or not runtime_version:
             raise ValueError(
                 "Positive concurrency/timeout and explicit runtime version required"
             )
+        if type(gpu_count) is not int or gpu_count < 1:
+            raise ValueError("gpu_count must be positive")
+        self.gpu_count = gpu_count
         self.model = model
         self.runtime_version = runtime_version
         self.base_url = base_url.rstrip("/")
@@ -137,6 +141,7 @@ class RuntimeV4:
     @property
     def identity(self):
         return {
+            **({"gpu_count": self.gpu_count} if self.gpu_count != 1 else {}),
             "framework": self.framework,
             "runtime_version": self.runtime_version,
             "model": self.model,
@@ -298,7 +303,7 @@ class RuntimeV4:
             with telemetry.activate():
                 process = start_server(
                     command,
-                    get_server_env(self.framework, 1, settings["server_args"]),
+                    get_server_env(self.framework, self.gpu_count, settings["server_args"]),
                     self.base_url + "/health",
                     False,
                 )

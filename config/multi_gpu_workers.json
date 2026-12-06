@@ -1,0 +1,60 @@
+{
+  "workers": [
+    {
+      "name": "w0",
+      "gpus": [
+        "0",
+        "1"
+      ],
+      "jupyter_port": 8888,
+      "inference_port": 8000,
+      "run_root": "/workspace/runs/w0",
+      "threads": 8,
+      "internal_ports": [],
+      "python": "/workspace/venvs/vllm/bin/python",
+      "engine": "vllm"
+    },
+    {
+      "name": "w1",
+      "gpus": [
+        "2",
+        "3"
+      ],
+      "jupyter_port": 8889,
+      "inference_port": 8001,
+      "run_root": "/workspace/runs/w1",
+      "threads": 8,
+      "internal_ports": [],
+      "python": "/workspace/venvs/sglang/bin/python",
+      "engine": "sglang"
+    },
+    {
+      "name": "w2",
+      "gpus": [
+        "4",
+        "5"
+      ],
+      "jupyter_port": 8890,
+      "inference_port": 8002,
+      "run_root": "/workspace/runs/w2",
+      "threads": 8,
+      "internal_ports": [],
+      "python": "/workspace/venvs/trtllm/bin/python",
+      "engine": "trtllm"
+    },
+    {
+      "name": "w3",
+      "gpus": [
+        "6",
+        "7"
+      ],
+      "jupyter_port": 8891,
+      "inference_port": 8003,
+      "run_root": "/workspace/runs/w3",
+      "threads": 8,
+      "internal_ports": [],
+      "python": "/workspace/venvs/vllm/bin/python",
+      "engine": "vllm"
+    }
+  ]
+}

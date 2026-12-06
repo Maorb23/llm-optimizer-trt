@@ -152,13 +152,30 @@ def verify_precision(values, precision_choices):
 class Phase1Runner:
     def __init__(self, settings, base_spaces, expanded_choices, extra_spaces, run_root,
                  precision_choices=None, trt_fp8_calibration=None,
-                 requests_by_concurrency=None, pruning_min_completed_requests=None):
+                 requests_by_concurrency=None, pruning_min_completed_requests=None,
+                 worker_config=None, parallelism=None):
         values = copy.deepcopy(DEFAULTS)
         values.update(copy.deepcopy(settings))
+        self.worker_config = worker_config
+        self.worker_benchmark_kwargs = {}
+        resolutions = {}
+        if worker_config is not None:
+            from .multi_gpu import prepare_worker
+            from .parallelism import ParallelismConfig
+            resolutions = prepare_worker(values, worker_config, parallelism or ParallelismConfig(tp=2),
+                                          [base_spaces, expanded_choices, extra_spaces])
+            run_root = worker_config.run_root
+            self.worker_benchmark_kwargs = {"inference_port": worker_config.inference_port}
+        elif parallelism is not None:
+            raise ValueError("parallelism requires worker_config")
         ExperimentConfig._validate(values)
         precision_choices = copy.deepcopy(precision_choices or {})
         trt_fp8_calibration = copy.deepcopy(trt_fp8_calibration or {})
-        verify_precision(values, precision_choices)
+        if worker_config is not None:
+            from .multi_gpu import verify_worker_precision
+            verify_worker_precision(values, precision_choices)
+        else:
+            verify_precision(values, precision_choices)
         request_map = {int(c): n for c, n in (requests_by_concurrency or {}).items()}
         minimum_map = {int(c): n for c, n in (pruning_min_completed_requests or {}).items()}
         for concurrency in values["concurrencies"]:
@@ -178,6 +195,10 @@ class Phase1Runner:
             "requests_by_concurrency": request_map,
             "pruning_min_completed_requests": minimum_map,
         }
+        if worker_config is not None:
+            from dataclasses import asdict
+            self.payload["multi_gpu"] = {"worker": asdict(worker_config),
+                "engines": {k: v.identity() for k, v in resolutions.items()}}
         encoded = json.dumps(self.payload, sort_keys=True)
         digest = hashlib.sha256(encoded.encode()).hexdigest()[:16]
         self.run_root = Path(run_root).resolve()
@@ -207,6 +228,10 @@ class Phase1Runner:
             engine_kwargs={"connect_args": {"timeout": 60}},
         )
 
+        if worker_config is not None:
+            from .multi_gpu import install_worker
+            install_worker(self, resolutions)
+
     @contextmanager
     def lock(self):
         self.run_root.mkdir(parents=True, exist_ok=True)
@@ -215,9 +240,14 @@ class Phase1Runner:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError("Another experiment owns this VM's GPU") from exc
+            lab = getattr(self, "lab", None)
+            if self.worker_config is not None and lab is not None:
+                lab.worker_lock_owned = True
             try:
                 yield
             finally:
+                if self.worker_config is not None and lab is not None:
+                    lab.worker_lock_owned = False
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
     def _calibrate(self, phase, target, concurrency, framework, samples, reuse=False):
