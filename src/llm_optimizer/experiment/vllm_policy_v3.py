@@ -22,6 +22,7 @@ for _name, _type in {
     "attention_config": str, "no_async_scheduling": bool,
     "disable_prefix_caching": bool, "prefill_schedule_interval": int,
     "watermark": float,
+    "enable_auto_tool_choice": bool, "tool_call_parser": str,
 }.items():
     V3_SERVER_CONFIGS[_name] = ArgConfig[_type](name=_name)
 

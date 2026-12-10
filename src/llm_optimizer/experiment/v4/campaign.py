@@ -508,13 +508,17 @@ def attach_campaign(runner, workloads):
 
     lab = runner.lab
     if lab.RUN_REAL_GPU and workloads.score_quality:
-        check_scorer_runtime(
-            next(iter(workloads.validation.values())).document["task"], workloads.scorer
-        )
+        if hasattr(workloads, "check_runtime"):
+            workloads.check_runtime()
+        else:
+            check_scorer_runtime(
+                next(iter(workloads.validation.values())).document["task"], workloads.scorer
+            )
     with runner.lock():
         workloads.save(runner.run_dir / "workloads")
     factory = lab.RepositoryBenchmark
-    lab.RepositoryBenchmark = CampaignBenchmark.bind(factory, workloads)
+    binding = getattr(workloads, "benchmark_factory", CampaignBenchmark)
+    lab.RepositoryBenchmark = binding.bind(factory, workloads)
     record = lab.record_measurement
 
     def record_measurement(trial, measured, concurrency):
@@ -542,7 +546,7 @@ def attach_campaign(runner, workloads):
             raise optuna.TrialPruned("Final task quality feasibility gate")
 
     lab.record_measurement = record_measurement
-    runner.held_out_benchmark = CampaignBenchmark.bind(
+    runner.held_out_benchmark = binding.bind(
         factory, workloads, held_out_run=True
     )
     runner.dataset_workloads = workloads

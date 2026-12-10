@@ -18,7 +18,10 @@ from llm_optimizer.experiment.parallelism import (
     ParallelismConfig,
     UnsupportedParallelism,
 )
-from llm_optimizer.experiment.parallelism_discovery import source_parameters
+from llm_optimizer.experiment.parallelism_discovery import (
+    merge_parameter,
+    source_parameters,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINES = ("vllm", "sglang", "trtllm")
@@ -128,6 +131,54 @@ def test_boolean_ep_and_combination_constraints():
     }
     with pytest.raises(UnsupportedParallelism, match="explicit false"):
         resolve_parallelism(ParallelismConfig(tp=2), replace(caps, parameters=params))
+
+
+@pytest.mark.parametrize("known_first", [False, True])
+def test_unresolved_ep_default_preserves_literal_default(known_first):
+    from llm_optimizer.experiment.parallelism import resolve_native
+
+    name = "enable_expert_parallel"
+    known = source_parameters(f"{name}: bool = False", {name})[name]
+    unknown = source_parameters(
+        f"{name}: bool = ParallelConfig.enable_expert_parallel", {name}
+    )[name]
+    params = {}
+    for parameter in ([known, unknown] if known_first else [unknown, known]):
+        merge_parameter(params, parameter)
+    aliases = {
+        "tp": ("tensor_parallel_size",),
+        "pp": ("pipeline_parallel_size",),
+        "dp": ("data_parallel_size",),
+        "ep": (name,),
+        "cp": ("decode_context_parallel_size",),
+    }
+    for dimension, (native_name,) in aliases.items():
+        if dimension != "ep":
+            params[native_name] = NativeParameter(native_name, "int", 1, True)
+    caps = Capabilities("vllm", "test", "/test", ("python",), params)
+    resolution = resolve_native(
+        ParallelismConfig(tp=2), caps, aliases,
+        allocation=lambda p: p.tp * p.pp * p.dp, revision="test",
+    )
+    assert resolution.native == {"tensor_parallel_size": 2}
+    assert resolution.requested.ep == 1
+
+
+@pytest.mark.parametrize("first, second", [(False, True), (True, False), (False, 0)])
+def test_conflicting_known_defaults_are_rejected(first, second):
+    name = "enable_expert_parallel"
+    params = {}
+    merge_parameter(params, NativeParameter(name, "bool", first, True))
+    with pytest.raises(UnsupportedParallelism, match="Conflicting defaults"):
+        merge_parameter(params, NativeParameter(name, "bool", second, True))
+
+
+def test_unresolved_ep_defaults_remain_unknown():
+    name = "enable_expert_parallel"
+    params = {}
+    merge_parameter(params, NativeParameter(name, "bool"))
+    merge_parameter(params, NativeParameter(name, "bool"))
+    assert not params[name].default_known
 
 
 def test_source_parser_schema_defaults_and_aliases():

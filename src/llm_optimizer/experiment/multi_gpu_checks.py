@@ -16,6 +16,9 @@ def available_ports(ports):
         for port in ports:
             sock = socket.socket()
             sockets.append(sock)
+            # Match server port reuse: closed connections in TIME_WAIT are
+            # reusable, while an active listener must still fail this check.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", port))
     finally:
         for sock in sockets:

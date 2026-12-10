@@ -18,6 +18,21 @@ from llm_optimizer.experiment.workflow import create_lab, execute
 lab = reference_lab_fixture
 
 
+def test_resume_contract_ignores_gpu_memory_but_preserves_gpu_identity():
+    from llm_optimizer.experiment.lab import _resume_contract_key
+
+    saved = {"environment": {"multi_gpu_allocation": [
+        {"index": "0", "uuid": "GPU-original", "memory_mib": 0, "local_device": 0}
+    ]}}
+    current = copy.deepcopy(saved)
+    current["environment"]["multi_gpu_allocation"][0]["memory_mib"] = 4
+    assert _resume_contract_key(saved) == _resume_contract_key(current)
+    assert saved["environment"]["multi_gpu_allocation"][0]["memory_mib"] == 0
+    assert current["environment"]["multi_gpu_allocation"][0]["memory_mib"] == 4
+    current["environment"]["multi_gpu_allocation"][0]["uuid"] = "GPU-other"
+    assert _resume_contract_key(saved) != _resume_contract_key(current)
+
+
 @pytest.fixture
 def config_path(tmp_path):
     c = copy.deepcopy(DEFAULTS)

@@ -28,6 +28,14 @@ from llm_optimizer.search_profiles import EXPANDED_CHOICES
 from llm_optimizer.trial_telemetry import TrialTelemetry
 
 
+def _resume_contract_key(contract):
+    """Compare settings without transient GPU memory observations."""
+    normalized = json.loads(json.dumps(contract, sort_keys=True))
+    for device in normalized.get("environment", {}).get("multi_gpu_allocation", []):
+        device.pop("memory_mib", None)
+    return json.dumps(normalized, sort_keys=True)
+
+
 def qlognei_candidates(
     train_x, train_obj, train_con, bounds, pending_x, *,
     noise_std_ms=None, settings=None, record_acquisition_time=None,
@@ -1501,7 +1509,7 @@ class Lab:
             if old.get("sampler_settings", {}).get("botorch_acquisition") == "qlognei":
                 old["sampler_settings"] = {**QLOGNEI_DEFAULTS, **old["sampler_settings"]}
             new = {k: v for k, v in contract.items() if k not in ignored}
-            if json.dumps(old, sort_keys=True) != json.dumps(new, sort_keys=True):
+            if _resume_contract_key(old) != _resume_contract_key(new):
                 raise ValueError(
                     "Existing study has different experimental settings. "
                     "Use its original settings or create a new study."

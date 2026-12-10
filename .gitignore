@@ -161,3 +161,9 @@ Thumbs.db
 
 # Local private key
 /private.pem
+
+# Generated artifacts
+/outputs.zip
+/outputs/
+/optimizer-controller.sqlite
+/experiment_results/

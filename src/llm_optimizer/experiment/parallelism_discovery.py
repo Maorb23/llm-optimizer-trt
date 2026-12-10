@@ -43,18 +43,21 @@ def merge_parameter(found, parameter):
         return
     if previous.kind != parameter.kind:
         raise UnsupportedParallelism(f"Conflicting types for {parameter.name}")
-    # Disagreement never establishes an omission-safe default.
-    same_default = (
-        previous.default_known
-        and parameter.default_known
-        and type(previous.default) is type(parameter.default)
-        and previous.default == parameter.default
-    )
+    # An unresolved reference is not evidence against a literal declaration.
+    # Reject actual disagreements immediately so a later declaration cannot
+    # accidentally restore an omission-safe default after a conflict.
+    if previous.default_known and parameter.default_known and (
+        type(previous.default) is not type(parameter.default)
+        or previous.default != parameter.default
+    ):
+        raise UnsupportedParallelism(f"Conflicting defaults for {parameter.name}")
+    default_source = previous if previous.default_known else parameter
     if previous.choices and parameter.choices and previous.choices != parameter.choices:
         raise UnsupportedParallelism(f"Conflicting choices for {parameter.name}")
     found[parameter.name] = replace(
         parameter,
-        default_known=same_default,
+        default=default_source.default,
+        default_known=default_source.default_known,
         choices=parameter.choices or previous.choices,
     )
 
